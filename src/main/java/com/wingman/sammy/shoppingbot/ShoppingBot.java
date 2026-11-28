@@ -12,6 +12,7 @@ import com.wingman.sammy.MediaProperties;
 import com.wingman.sammy.dto.SavedMedia;
 import com.wingman.sammy.dto.StoreDtoMedia;
 import com.wingman.sammy.exceptions.InvalidMediaException;
+import com.wingman.sammy.exceptions.WriteFileException;
 import com.wingman.sammy.shoppingbot.domain.ItemStatus;
 import com.wingman.sammy.utilities.HashHandler;
 import org.apache.tika.Tika;
@@ -23,6 +24,8 @@ import org.springframework.stereotype.Component;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -135,54 +138,103 @@ public class ShoppingBot {
     }
 
     private SavedMedia saveMedia (LinkedWhatsAppClient client, MediaMessage media, String key, Jid sender) {
-        var declaredSize = media.fileLength()
-                .orElseThrow(() -> new InvalidMediaException("File size missing"));
+        basicValidation (media);
+        byte [] mediaByte = downLoadMedia (client, media);
+        MimeType detectedMedia = verifyMimeType (mediaByte);
+        Path path = mediaProperties.storageDirectory().resolve(sender.user());
+        String hash = encoder.encode(mediaByte);
+        String fileName = storeFile(mediaByte, detectedMedia, path, 3);
+        Path target = path.resolve(fileName);
 
-        if (declaredSize > mediaProperties.maxSizeBytes() || declaredSize < 0) {
-            throw new InvalidMediaException("File size outside allowed range");
+        try {
+            return persistence.insertMediaData(new StoreDtoMedia(
+                    fileName,
+                    detectedMedia.getName(),
+                    mediaByte.length,
+                    LocalDateTime.now(ZoneOffset.UTC),
+                    path.toString(),
+                    key,
+                    sender.toString(),
+                    hash
+            ));
+        } catch (DataAccessException | IllegalStateException e){
+                try {
+                    Files.deleteIfExists(target);
+                } catch (IOException cleanupFailure) {
+                    e.addSuppressed(cleanupFailure);
+                }
+            throw e;
         }
+    }
 
-        try (InputStream input = client.downloadMedia(media)) {
-            byte[] bytes = input.readNBytes(mediaProperties.maxSizeBytes() + 1);
-            if (bytes.length > mediaProperties.maxSizeBytes()) {
-                throw new InvalidMediaException("File exceeds maximum size");
+    private String storeFile(byte[] mediaByte, MimeType detectedMedia, Path path, int retries) {
+        String fileName = UUID.randomUUID() + detectedMedia.getExtension();
+        Path target = path.resolve(fileName);
+        boolean created = false;
+
+        try {
+            Files.createDirectories(path);
+
+            try (OutputStream output = Files.newOutputStream(
+                    target, StandardOpenOption.CREATE_NEW)) {
+                created = true;
+                output.write(mediaByte);
+            } catch (FileAlreadyExistsException e) {
+                if (retries > 0)
+                    return storeFile(mediaByte, detectedMedia, path, retries - 1);
+                throw e;
+            }
+            return fileName;
+        } catch (IOException failure) {
+            if (created) {
+                try {
+                    Files.deleteIfExists(target);
+                } catch (IOException cleanupFailure) {
+                    failure.addSuppressed(cleanupFailure);
+                }
             }
 
+            throw new WriteFileException(
+                    "Failed to write media file: " + target,
+                    failure
+            );
+        }
+    }
+
+    private MimeType verifyMimeType(byte[] mediaByte) {
+        try {
             MimeType detectedMedia = MimeTypes.getDefaultMimeTypes()
-                    .forName(tika.detect(bytes));
+                    .forName(tika.detect(mediaByte));
 
             if (!mediaProperties.allowedMimeTypes().contains(detectedMedia.getName())) {
                 throw new InvalidMediaException(
                         "Unsupported media type: " + detectedMedia.getName()
                 );
             }
-
-            String extension = detectedMedia.getExtension();
-
-            Path path = mediaProperties.storageDirectory().resolve(sender.user());
-            Files.createDirectories(path);
-            String fileName = UUID.randomUUID() + extension;
-            Path target = path.resolve(fileName);
-            Files.write(target, bytes, StandardOpenOption.CREATE_NEW);
-            StoreDtoMedia storeDtoMedia = new StoreDtoMedia(
-                    fileName,
-                    detectedMedia.getName(),
-                    bytes.length,
-                    LocalDateTime.now(ZoneOffset.UTC),
-                    path.toString(),
-                    key,
-                    sender.toString(),
-                    encoder.encode(bytes)
-            );
-            return persistence.insertMediaData(storeDtoMedia);
-        } catch (DataAccessException e){
-            throw new RuntimeException("Temporary");
-            // TODO: handle recovery if applicable and file deletion if not
-        } catch (MimeTypeException e){
+            return detectedMedia;
+        }  catch (MimeTypeException e){
             throw new IllegalStateException("Tika returned an invalid MIME type", e);
+        }
+    }
+
+    private byte[] downLoadMedia(LinkedWhatsAppClient client, MediaMessage media) {
+        try (InputStream input = client.downloadMedia(media)) {
+            byte[] bytes = input.readNBytes(mediaProperties.maxSizeBytes() + 1);
+            if (bytes.length > mediaProperties.maxSizeBytes()) {
+                throw new InvalidMediaException("File exceeds maximum size");
+            }
+            return bytes;
         } catch (IOException e){
             throw new RuntimeException(e); //TODO: Classify recoverable/non-recoverable and replace temporary RuntimeException
         }
     }
 
+    private void basicValidation (MediaMessage media) {
+        var declaredSize = media.fileLength()
+                .orElseThrow(() -> new InvalidMediaException("File size missing"));
+
+        if (declaredSize > mediaProperties.maxSizeBytes() || declaredSize < 0) {
+            throw new InvalidMediaException("File size outside allowed range");
+        }
+    }
 }

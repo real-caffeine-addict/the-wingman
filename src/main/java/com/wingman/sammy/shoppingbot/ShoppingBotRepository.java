@@ -74,6 +74,7 @@ public class ShoppingBotRepository {
                 """, id, item);
     }
 
+    @Transactional
     public SavedMedia insertMediaData(StoreDtoMedia storeDtoMedia) {
         GeneratedKeyHolder key = new GeneratedKeyHolder();
         BeanPropertySqlParameterSource params = new BeanPropertySqlParameterSource(storeDtoMedia);
@@ -85,8 +86,8 @@ public class ShoppingBotRepository {
         return new SavedMedia(
                 keyValue.longValue(),
                 storeDtoMedia.path(),
-                storeDtoMedia.fileName()
-
+                storeDtoMedia.fileName(),
+                storeDtoMedia.mimeType()
         );
     }
 }

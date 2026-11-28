@@ -4,16 +4,22 @@ import com.wingman.sammy.dto.SavedMedia;
 import com.wingman.sammy.dto.StoreDtoMedia;
 import com.wingman.sammy.shoppingbot.domain.ItemStatus;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.jdbc.test.autoconfigure.JdbcTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.namedparam.NamedParameterJdbcTemplate;
+import org.springframework.jdbc.core.namedparam.SqlParameterSource;
+import org.springframework.jdbc.support.KeyHolder;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
@@ -27,6 +33,9 @@ public class ShoppingBotRepositoryTest {
     private ShoppingBotRepository repo;
     @Autowired
     private JdbcTemplate jdbcTemplate;
+
+    @MockitoSpyBean
+    private NamedParameterJdbcTemplate namedJdbc;
 
     @Test
     public void listWithDuplicate () {
@@ -146,7 +155,7 @@ public class ShoppingBotRepositoryTest {
         assertNotNull(saved.id());
         assertTrue(saved.id() > 0);
         assertEquals(
-                new SavedMedia(saved.id(), media.path(), media.fileName()),
+                new SavedMedia(saved.id(), media.path(), media.fileName(), media.mimeType()),
                 saved
         );
 
@@ -222,5 +231,62 @@ public class ShoppingBotRepositoryTest {
                 saved.id()
         );
         assertEquals(first.fileName(), storedFileName);
+    }
+
+    @Test
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    void rollsBackMediaInsertWhenGeneratedIdIsMissing() {
+        String messageId = "missing-generated-id-test";
+
+        StoreDtoMedia media = new StoreDtoMedia(
+                "rollback-test.pdf",
+                "application/pdf",
+                100,
+                LocalDateTime.now(ZoneOffset.UTC),
+                "test/media",
+                messageId,
+                "972509876543@s.whatsapp.net",
+                "a".repeat(64)
+        );
+
+        Mockito.doAnswer(invocation -> {
+            int updatedRows = (Integer) invocation.callRealMethod();
+            assertEquals(1, updatedRows);
+
+            KeyHolder keyHolder = invocation.getArgument(2);
+            keyHolder.getKeyList().clear();
+
+            return updatedRows;
+        }).when(namedJdbc).update(
+                Mockito.anyString(),
+                Mockito.any(SqlParameterSource.class),
+                Mockito.any(KeyHolder.class),
+                Mockito.any(String[].class)
+        );
+
+        try {
+            IllegalStateException thrown = assertThrows(
+                    IllegalStateException.class,
+                    () -> repo.insertMediaData(media)
+            );
+
+            assertEquals(
+                    "Failed to retrieve generated media id",
+                    thrown.getMessage()
+            );
+
+            Integer count = jdbcTemplate.queryForObject(
+                    "SELECT COUNT(*) FROM downloaded_media WHERE message_id = ?",
+                    Integer.class,
+                    messageId
+            );
+
+            assertEquals(0, count);
+        } finally {
+            jdbcTemplate.update(
+                    "DELETE FROM downloaded_media WHERE message_id = ?",
+                    messageId
+            );
+        }
     }
 }

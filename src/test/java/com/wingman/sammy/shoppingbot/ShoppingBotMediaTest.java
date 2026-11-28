@@ -11,21 +11,25 @@ import com.github.auties00.cobalt.wire.linked.message.media.*;
 import com.wingman.sammy.MediaProperties;
 import com.wingman.sammy.dto.StoreDtoMedia;
 import com.wingman.sammy.exceptions.InvalidMediaException;
+import com.wingman.sammy.exceptions.WriteFileException;
 import com.wingman.sammy.utilities.HashHandler;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.springframework.dao.DataIntegrityViolationException;
 
-import java.io.ByteArrayInputStream;
-import java.io.IOException;
-import java.io.InputStream;
+import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.UUID;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -422,5 +426,395 @@ public class ShoppingBotMediaTest {
         assertSame(failure, thrown.getCause());
         Mockito.verifyNoInteractions(repo);
         assertStorageIsEmpty();
+    }
+
+    @Test
+    void deletesSavedFileWhenDatabaseInsertFails() throws IOException {
+        loadImageHelper();
+
+        ImageMessage imageMessage = new ImageMessageBuilder()
+                .mediaSize((long) image.length)
+                .mimetype("image/jpeg")
+                .build();
+
+        Mockito.when(client.downloadMedia(imageMessage))
+                .thenReturn(new ByteArrayInputStream(image));
+
+        DataIntegrityViolationException failure =
+                new DataIntegrityViolationException("Simulated insert failure");
+
+        Mockito.when(repo.insertMediaData(Mockito.any(StoreDtoMedia.class)))
+                .thenAnswer(invocation -> {
+                    StoreDtoMedia media = invocation.getArgument(0);
+                    Path savedFile = Path.of(media.path())
+                            .resolve(media.fileName());
+
+                    assertTrue(Files.isRegularFile(savedFile));
+                    throw failure;
+                });
+
+        ChatMessageInfo info = mediaInfo(imageMessage, "database-failure-test");
+
+        DataIntegrityViolationException thrown = assertThrows(
+                DataIntegrityViolationException.class,
+                () -> bot.onShoppingBotMessage(client, info)
+        );
+
+        assertSame(failure, thrown);
+        Mockito.verify(repo).insertMediaData(Mockito.any(StoreDtoMedia.class));
+
+        try (Stream<Path> files = Files.walk(storageDirectory)) {
+            assertFalse(files.anyMatch(Files::isRegularFile));
+        }
+    }
+
+    @Test
+    void deletesSavedFileWhenRepositoryReturnsNoGeneratedId() throws IOException {
+        loadImageHelper();
+
+        ImageMessage imageMessage = new ImageMessageBuilder()
+                .mediaSize((long) image.length)
+                .mimetype("image/jpeg")
+                .build();
+
+        Mockito.when(client.downloadMedia(imageMessage))
+                .thenReturn(new ByteArrayInputStream(image));
+
+        IllegalStateException failure =
+                new IllegalStateException("Failed to retrieve generated media id");
+
+        Mockito.when(repo.insertMediaData(Mockito.any(StoreDtoMedia.class)))
+                .thenThrow(failure);
+
+        ChatMessageInfo info = mediaInfo(imageMessage, "missing-generated-id-test");
+
+        IllegalStateException thrown = assertThrows(
+                IllegalStateException.class,
+                () -> bot.onShoppingBotMessage(client, info)
+        );
+
+        assertSame(failure, thrown);
+        Mockito.verify(repo).insertMediaData(Mockito.any(StoreDtoMedia.class));
+
+        try (Stream<Path> files = Files.walk(storageDirectory)) {
+            assertFalse(files.anyMatch(Files::isRegularFile));
+        }
+    }
+
+    @Test
+    void doesNotInsertMetadataWhenFileStorageFails() throws IOException {
+        loadImageHelper();
+
+        Path blockedDirectory = storageDirectory.resolve(sender.user());
+        Files.writeString(blockedDirectory, "Existing file");
+
+        ImageMessage imageMessage = new ImageMessageBuilder()
+                .mediaSize((long) image.length)
+                .mimetype("image/jpeg")
+                .build();
+
+        Mockito.when(client.downloadMedia(imageMessage))
+                .thenReturn(new ByteArrayInputStream(image));
+
+        ChatMessageInfo info = mediaInfo(imageMessage, "file-write-failure-test");
+
+        WriteFileException thrown = assertThrows(
+                WriteFileException.class,
+                () -> bot.onShoppingBotMessage(client, info)
+        );
+
+        assertInstanceOf(IOException.class, thrown.getCause());
+        Mockito.verifyNoInteractions(repo);
+
+        assertEquals("Existing file", Files.readString(blockedDirectory));
+
+        try (Stream<Path> files = Files.walk(storageDirectory)) {
+            assertEquals(1L, files.filter(Files::isRegularFile).count());
+        }
+    }
+
+    @Test
+    void doesNotStoreMediaWhenDownloadStreamCloseFails() throws IOException {
+        loadImageHelper();
+
+        ImageMessage imageMessage = new ImageMessageBuilder()
+                .mediaSize((long) image.length)
+                .mimetype("image/jpeg")
+                .build();
+
+        IOException failure = new IOException("Simulated stream close failure");
+
+        InputStream input = new ByteArrayInputStream(image) {
+            @Override
+            public void close() throws IOException {
+                throw failure;
+            }
+        };
+
+        Mockito.when(client.downloadMedia(imageMessage))
+                .thenReturn(input);
+
+        ChatMessageInfo info = mediaInfo(imageMessage, "stream-close-failure-test");
+
+        RuntimeException thrown = assertThrows(
+                RuntimeException.class,
+                () -> bot.onShoppingBotMessage(client, info)
+        );
+
+        assertSame(failure, thrown.getCause());
+        Mockito.verifyNoInteractions(repo);
+        assertStorageIsEmpty();
+    }
+
+    @Test
+    void retriesWithNewFilenameWhenFileAlreadyExists() throws IOException {
+        loadDocumentHelper();
+
+        UUID existingId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+        UUID replacementId = UUID.fromString("00000000-0000-0000-0000-000000000002");
+
+        Path senderDirectory = storageDirectory.resolve(sender.user());
+        Files.createDirectories(senderDirectory);
+
+        Path existingFile = senderDirectory.resolve(existingId + ".pdf");
+        Files.writeString(existingFile, "Existing file");
+
+        DocumentMessage document = new DocumentMessageBuilder()
+                .mediaSize((long) pdf.length)
+                .mimetype("application/pdf")
+                .build();
+
+        Mockito.when(client.downloadMedia(document))
+                .thenReturn(new ByteArrayInputStream(pdf));
+
+        ChatMessageInfo info = mediaInfo(document, "filename-collision-test");
+
+        try (MockedStatic<UUID> uuidMock = Mockito.mockStatic(UUID.class)) {
+            uuidMock.when(UUID::randomUUID)
+                    .thenReturn(existingId, replacementId);
+
+            bot.onShoppingBotMessage(client, info);
+
+            uuidMock.verify(UUID::randomUUID, Mockito.times(2));
+        }
+
+        ArgumentCaptor<StoreDtoMedia> captor =
+                ArgumentCaptor.forClass(StoreDtoMedia.class);
+        Mockito.verify(repo).insertMediaData(captor.capture());
+
+        StoreDtoMedia stored = captor.getValue();
+        Path savedFile = Path.of(stored.path()).resolve(stored.fileName());
+
+        assertEquals(replacementId + ".pdf", stored.fileName());
+        assertArrayEquals(pdf, Files.readAllBytes(savedFile));
+        assertEquals("Existing file", Files.readString(existingFile));
+    }
+
+    @Test
+    void failsWhenFilenameCollisionRetriesAreExhausted() throws IOException {
+        loadDocumentHelper();
+
+        UUID existingId = UUID.fromString("00000000-0000-0000-0000-000000000001");
+
+        Path senderDirectory = storageDirectory.resolve(sender.user());
+        Files.createDirectories(senderDirectory);
+
+        Path existingFile = senderDirectory.resolve(existingId + ".pdf");
+        Files.writeString(existingFile, "Existing file");
+
+        DocumentMessage document = new DocumentMessageBuilder()
+                .mediaSize((long) pdf.length)
+                .mimetype("application/pdf")
+                .build();
+
+        Mockito.when(client.downloadMedia(document))
+                .thenReturn(new ByteArrayInputStream(pdf));
+
+        ChatMessageInfo info = mediaInfo(document, "collision-retries-exhausted-test");
+
+        try (MockedStatic<UUID> uuidMock = Mockito.mockStatic(UUID.class)) {
+            uuidMock.when(UUID::randomUUID).thenReturn(existingId);
+
+            WriteFileException thrown = assertThrows(
+                    WriteFileException.class,
+                    () -> bot.onShoppingBotMessage(client, info)
+            );
+
+            assertInstanceOf(FileAlreadyExistsException.class, thrown.getCause());
+
+            // Production code expects failure in 4th attempt.
+            // We are verifying 5 called to account for one TaggedInputStream call during Tika MIME detection.
+            uuidMock.verify(UUID::randomUUID, Mockito.times(5));
+        }
+
+        Mockito.verifyNoInteractions(repo);
+        assertEquals("Existing file", Files.readString(existingFile));
+
+        try (Stream<Path> files = Files.walk(storageDirectory)) {
+            assertEquals(1L, files.filter(Files::isRegularFile).count());
+        }
+    }
+
+    @Test
+    void deletesPartialFileWhenWritingFails() throws IOException {
+        loadImageHelper();
+
+        ImageMessage imageMessage = new ImageMessageBuilder()
+                .mediaSize((long) image.length)
+                .mimetype("image/jpeg")
+                .build();
+
+        Mockito.when(client.downloadMedia(imageMessage))
+                .thenReturn(new ByteArrayInputStream(image));
+
+        ChatMessageInfo info = mediaInfo(imageMessage, "partial-write-failure-test");
+        IOException failure = new IOException("Simulated partial write failure");
+
+        try (MockedStatic<Files> filesMock = Mockito.mockStatic(
+                Files.class,
+                invocation -> {
+                    Object result = invocation.callRealMethod();
+
+                    if (invocation.getMethod().getName().equals("newOutputStream")) {
+                        return new FilterOutputStream((OutputStream) result) {
+                            @Override
+                            public void write(byte[] bytes) throws IOException {
+                                out.write(bytes, 0, 1);
+                                throw failure;
+                            }
+                        };
+                    }
+
+                    return result;
+                })) {
+
+            WriteFileException thrown = assertThrows(
+                    WriteFileException.class,
+                    () -> bot.onShoppingBotMessage(client, info)
+            );
+
+            assertSame(failure, thrown.getCause());
+        }
+
+        Mockito.verifyNoInteractions(repo);
+
+        try (Stream<Path> files = Files.walk(storageDirectory)) {
+            assertFalse(files.anyMatch(Files::isRegularFile));
+        }
+    }
+
+    @Test
+    void preservesCleanupFailureWhenPartialFileDeletionFails() throws IOException {
+        loadImageHelper();
+
+        ImageMessage imageMessage = new ImageMessageBuilder()
+                .mediaSize((long) image.length)
+                .mimetype("image/jpeg")
+                .build();
+
+        Mockito.when(client.downloadMedia(imageMessage))
+                .thenReturn(new ByteArrayInputStream(image));
+
+        ChatMessageInfo info = mediaInfo(imageMessage, "cleanup-failure-test");
+
+        IOException writeFailure = new IOException("Simulated write failure");
+        IOException cleanupFailure = new IOException("Simulated deletion failure");
+
+        try (MockedStatic<Files> filesMock = Mockito.mockStatic(
+                Files.class,
+                invocation -> {
+                    if (invocation.getMethod().getName().equals("deleteIfExists")) {
+                        throw cleanupFailure;
+                    }
+
+                    Object result = invocation.callRealMethod();
+
+                    if (invocation.getMethod().getName().equals("newOutputStream")) {
+                        return new FilterOutputStream((OutputStream) result) {
+                            @Override
+                            public void write(byte[] bytes) throws IOException {
+                                out.write(bytes, 0, 1);
+                                throw writeFailure;
+                            }
+                        };
+                    }
+
+                    return result;
+                })) {
+
+            WriteFileException thrown = assertThrows(
+                    WriteFileException.class,
+                    () -> bot.onShoppingBotMessage(client, info)
+            );
+
+            assertSame(writeFailure, thrown.getCause());
+            assertEquals(1, writeFailure.getSuppressed().length);
+            assertSame(cleanupFailure, writeFailure.getSuppressed()[0]);
+        }
+
+        Mockito.verifyNoInteractions(repo);
+
+        try (Stream<Path> files = Files.walk(storageDirectory)) {
+            List<Path> remainingFiles = files
+                    .filter(Files::isRegularFile)
+                    .toList();
+
+            assertEquals(1, remainingFiles.size());
+            assertEquals(1L, Files.size(remainingFiles.getFirst()));
+        }
+    }
+
+    @Test
+    void preservesDatabaseFailureWhenFileDeletionFails() throws IOException {
+        loadImageHelper();
+
+        ImageMessage imageMessage = new ImageMessageBuilder()
+                .mediaSize((long) image.length)
+                .mimetype("image/jpeg")
+                .build();
+
+        Mockito.when(client.downloadMedia(imageMessage))
+                .thenReturn(new ByteArrayInputStream(image));
+
+        DataIntegrityViolationException databaseFailure =
+                new DataIntegrityViolationException("Simulated insert failure");
+        IOException cleanupFailure =
+                new IOException("Simulated deletion failure");
+
+        Mockito.when(repo.insertMediaData(Mockito.any(StoreDtoMedia.class)))
+                .thenThrow(databaseFailure);
+
+        ChatMessageInfo info = mediaInfo(imageMessage, "database-cleanup-failure-test");
+
+        try (MockedStatic<Files> filesMock = Mockito.mockStatic(
+                Files.class,
+                invocation -> {
+                    if (invocation.getMethod().getName().equals("deleteIfExists")) {
+                        throw cleanupFailure;
+                    }
+
+                    return invocation.callRealMethod();
+                })) {
+
+            DataIntegrityViolationException thrown = assertThrows(
+                    DataIntegrityViolationException.class,
+                    () -> bot.onShoppingBotMessage(client, info)
+            );
+
+            assertSame(databaseFailure, thrown);
+            assertEquals(1, thrown.getSuppressed().length);
+            assertSame(cleanupFailure, thrown.getSuppressed()[0]);
+        }
+
+        Mockito.verify(repo).insertMediaData(Mockito.any(StoreDtoMedia.class));
+
+        try (Stream<Path> files = Files.walk(storageDirectory)) {
+            List<Path> remainingFiles = files
+                    .filter(Files::isRegularFile)
+                    .toList();
+
+            assertEquals(1, remainingFiles.size());
+            assertArrayEquals(image, Files.readAllBytes(remainingFiles.getFirst()));
+        }
     }
 }
