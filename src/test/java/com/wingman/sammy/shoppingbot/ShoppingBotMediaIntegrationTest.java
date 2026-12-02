@@ -47,6 +47,8 @@ public class ShoppingBotMediaIntegrationTest {
     @TempDir
     Path storageDirectory;
 
+    private final MediaHandlingHelper helper = Mockito.mock(MediaHandlingHelper.class);
+
     @Test
     void savesReceivedPdfToDiskAndDatabase() throws IOException {
         byte[] content;
@@ -67,6 +69,7 @@ public class ShoppingBotMediaIntegrationTest {
 
         ShoppingBot bot = new ShoppingBot(
                 repo,
+                helper,
                 new HashHandler(),
                 properties
         );

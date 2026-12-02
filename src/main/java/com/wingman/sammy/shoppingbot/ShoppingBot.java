@@ -40,14 +40,17 @@ import java.util.stream.Collectors;
 public class ShoppingBot {
     private final Jid GROUP = Jid.of("120363415109588611@g.us");
     private final ShoppingBotRepository persistence;
+    private final MediaHandlingHelper mediaHelper;
     private final MediaProperties mediaProperties;
     private final Tika tika = new Tika();
     private final HashHandler encoder;
 
     public ShoppingBot (ShoppingBotRepository persistence,
+                        MediaHandlingHelper mediaHelper,
                         HashHandler encoder,
                         MediaProperties mediaProperties) {
         this.persistence = persistence;
+        this.mediaHelper = mediaHelper;
         this.encoder = encoder;
         this.mediaProperties = mediaProperties;
     }
@@ -66,8 +69,14 @@ public class ShoppingBot {
         if (message.message().content() instanceof MediaMessage media) {
             var key = message.key().id().orElse(null);
             var sender = message.senderJid().orElse(null);
-            if (key != null && sender != null)
-                saveMedia(client, media, key, sender);
+            if (key != null && sender != null) {
+                SavedMedia savedMedia = saveMedia(client, media, key, sender);
+                String parsedMedia;
+                if (savedMedia.mimeType().startsWith("image/"))
+                    mediaHelper.imageAnalyzer(savedMedia);
+                if ("application/pdf".equals(savedMedia.mimeType()))
+                    parsedMedia = mediaHelper.pdfParser(savedMedia);
+            }
             return;
         }
 

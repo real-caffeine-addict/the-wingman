@@ -9,10 +9,12 @@ import com.github.auties00.cobalt.wire.linked.chat.ChatMessageInfoBuilder;
 import com.github.auties00.cobalt.wire.linked.message.LinkedMessageContainer;
 import com.github.auties00.cobalt.wire.linked.message.media.*;
 import com.wingman.sammy.MediaProperties;
+import com.wingman.sammy.dto.SavedMedia;
 import com.wingman.sammy.dto.StoreDtoMedia;
 import com.wingman.sammy.exceptions.InvalidMediaException;
 import com.wingman.sammy.exceptions.WriteFileException;
 import com.wingman.sammy.utilities.HashHandler;
+import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -37,6 +39,7 @@ import static org.junit.jupiter.api.Assertions.*;
 public class ShoppingBotMediaTest {
     LinkedWhatsAppClient client = Mockito.mock(LinkedWhatsAppClient.class);
     ShoppingBotRepository repo = Mockito.mock(ShoppingBotRepository.class);
+    MediaHandlingHelper helper = Mockito.mock(MediaHandlingHelper.class);
 
     @TempDir
     Path storageDirectory;
@@ -46,32 +49,14 @@ public class ShoppingBotMediaTest {
     private ShoppingBot bot;
     private final Jid sender = Jid.of("972509876543@s.whatsapp.net");
 
-    byte[] audio;
-    byte[] image;
-    byte[] pdf;
+    private byte[] loadResource(String fileName) throws IOException {
+        String resourcePath = "/media/" + fileName;
 
-    private void loadAudioHelper () {
-        try (InputStream input = getClass().getResourceAsStream("/media/test_recording.ogg")) {
-            audio = Objects.requireNonNull(input, "Missing test recording")
-                    .readAllBytes();
-        } catch (IOException e) {
-            throw new RuntimeException("IOException thrown while loading resource\n" + e);
-        }
-    }
-    private void loadImageHelper () {
-        try (InputStream input = getClass().getResourceAsStream("/media/test_image.jpeg")) {
-            image = Objects.requireNonNull(input, "Missing test image")
-                    .readAllBytes();
-        } catch (IOException e) {
-            throw new RuntimeException("IOException thrown while loading resource\n" + e);
-        }
-    }
-    private void loadDocumentHelper () {
-        try (InputStream input = getClass().getResourceAsStream("/media/test_pdf.pdf")) {
-            pdf = Objects.requireNonNull(input, "Missing test document")
-                    .readAllBytes();
-        } catch (IOException e) {
-            throw new RuntimeException("IOException thrown while loading resource\n" + e);
+        try (InputStream input = getClass().getResourceAsStream(resourcePath)) {
+            return Objects.requireNonNull(
+                    input,
+                    "Missing test resource: " + resourcePath
+            ).readAllBytes();
         }
     }
 
@@ -95,6 +80,47 @@ public class ShoppingBotMediaTest {
         }
     }
 
+    private void stubSuccessfulMediaInsert() {
+        Mockito.when(repo.insertMediaData(Mockito.any(StoreDtoMedia.class)))
+                .thenAnswer(invocation -> {
+                    StoreDtoMedia media = invocation.getArgument(0);
+
+                    return new SavedMedia(
+                            1L,
+                            media.path(),
+                            media.fileName(),
+                            media.mimeType()
+                    );
+                });
+    }
+
+    private StoreDtoMedia captureStoredMedia() {
+        ArgumentCaptor<StoreDtoMedia> captor =
+                ArgumentCaptor.forClass(StoreDtoMedia.class);
+
+        Mockito.verify(repo).insertMediaData(captor.capture());
+
+        return captor.getValue();
+    }
+
+    private void assertNoStoredFiles() throws IOException {
+        try (Stream<Path> files = Files.walk(storageDirectory)) {
+            assertFalse(files.anyMatch(Files::isRegularFile));
+        }
+    }
+
+    private ImageMessage downloadableImage(byte[] content) {
+        ImageMessage message = new ImageMessageBuilder()
+                .mediaSize((long) content.length)
+                .mimetype("image/jpeg")
+                .build();
+
+        Mockito.when(client.downloadMedia(message))
+                .thenReturn(new ByteArrayInputStream(content));
+
+        return message;
+    }
+
     @BeforeEach
     void setUp() {
         mediaProperties = new MediaProperties(
@@ -103,12 +129,12 @@ public class ShoppingBotMediaTest {
                 storageDirectory
         );
         hashHandler = new HashHandler();
-        bot = new ShoppingBot(repo, hashHandler, mediaProperties);
+        bot = new ShoppingBot(repo, helper, hashHandler, mediaProperties);
     }
 
     @Test
     public void audioDownloadHappyPath () throws IOException {
-        loadAudioHelper();
+        byte[] audio = loadResource("test_recording.ogg");
         AudioMessage audioMessage = new  AudioMessageBuilder()
                 .mediaSize((long) audio.length)
                 .mimetype("audio/ogg; codecs=opus")
@@ -118,16 +144,13 @@ public class ShoppingBotMediaTest {
         Mockito.when(client.downloadMedia(audioMessage))
                 .thenReturn(new ByteArrayInputStream(audio));
 
+        stubSuccessfulMediaInsert();
+
         ChatMessageInfo info = mediaInfo(audioMessage, "audio-message-test");
 
         bot.onShoppingBotMessage(client, info);
 
-        ArgumentCaptor<StoreDtoMedia> captor =
-                ArgumentCaptor.forClass(StoreDtoMedia.class);
-
-        Mockito.verify(repo).insertMediaData(captor.capture());
-
-        StoreDtoMedia stored = captor.getValue();
+        StoreDtoMedia stored = captureStoredMedia();
 
         Path savedFile = Path.of(stored.path()).resolve(stored.fileName());
 
@@ -149,24 +172,16 @@ public class ShoppingBotMediaTest {
 
     @Test
     public void imageDownloadHappyPath () throws IOException {
-        loadImageHelper();
-        ImageMessage imageMessage =  new ImageMessageBuilder()
-                .mediaSize((long) image.length)
-                .mimetype("image/jpeg")
-                .build();
-        Mockito.when(client.downloadMedia(imageMessage))
-                .thenReturn(new ByteArrayInputStream(image));
+        byte[] image = loadResource("test_image.jpeg");
+        ImageMessage imageMessage = downloadableImage(image);
+
+        stubSuccessfulMediaInsert();
 
         ChatMessageInfo info = mediaInfo(imageMessage, "image-message-test");
 
         bot.onShoppingBotMessage(client, info);
 
-        ArgumentCaptor<StoreDtoMedia> captor =
-                ArgumentCaptor.forClass(StoreDtoMedia.class);
-
-        Mockito.verify(repo).insertMediaData(captor.capture());
-
-        StoreDtoMedia stored = captor.getValue();
+        StoreDtoMedia stored = captureStoredMedia();
 
         Path savedFile = Path.of(stored.path()).resolve(stored.fileName());
 
@@ -188,7 +203,7 @@ public class ShoppingBotMediaTest {
 
     @Test
     void documentDownloadHappyPath() throws IOException {
-        loadDocumentHelper();
+        byte[] pdf = loadResource("test_pdf.pdf");
 
         DocumentMessage document = new DocumentMessageBuilder()
                 .mediaSize((long) pdf.length)
@@ -198,13 +213,12 @@ public class ShoppingBotMediaTest {
         Mockito.when(client.downloadMedia(document))
                 .thenReturn(new ByteArrayInputStream(pdf));
 
+        stubSuccessfulMediaInsert();
+
         bot.onShoppingBotMessage(client, mediaInfo(document, "pdf-message-test"));
 
-        ArgumentCaptor<StoreDtoMedia> captor =
-                ArgumentCaptor.forClass(StoreDtoMedia.class);
-        Mockito.verify(repo).insertMediaData(captor.capture());
+        StoreDtoMedia stored = captureStoredMedia();
 
-        StoreDtoMedia stored = captor.getValue();
         Path expectedDirectory = storageDirectory.resolve(sender.user());
         Path savedFile = Path.of(stored.path()).resolve(stored.fileName());
 
@@ -276,13 +290,7 @@ public class ShoppingBotMediaTest {
         byte[] content = "This is plain text, not a JPEG."
                 .getBytes(StandardCharsets.UTF_8);
 
-        ImageMessage imageMessage = new ImageMessageBuilder()
-                .mediaSize((long) content.length)
-                .mimetype("image/jpeg")
-                .build();
-
-        Mockito.when(client.downloadMedia(imageMessage))
-                .thenReturn(new ByteArrayInputStream(content));
+        ImageMessage imageMessage = downloadableImage(content);
 
         ChatMessageInfo info = mediaInfo(imageMessage, "unsupported-media-test");
 
@@ -334,15 +342,15 @@ public class ShoppingBotMediaTest {
 
     @Test
     void acceptsMediaExactlyAtSizeLimit() throws IOException {
-        loadDocumentHelper();
+        byte[] pdf = loadResource("test_pdf.pdf");
 
-        // המגבלה שווה לגודל קובץ תקין; אין צורך לייצר קובץ של 2 MiB.
+        // Length equals valid length; There is no need to create 2MiB file.
         MediaProperties properties = new MediaProperties(
                 pdf.length,
                 Set.of("application/pdf"),
                 storageDirectory
         );
-        ShoppingBot boundaryBot = new ShoppingBot(repo, hashHandler, properties);
+        ShoppingBot boundaryBot = new ShoppingBot(repo, helper, hashHandler, properties);
 
         DocumentMessage document = new DocumentMessageBuilder()
                 .mediaSize((long) pdf.length)
@@ -352,16 +360,15 @@ public class ShoppingBotMediaTest {
         Mockito.when(client.downloadMedia(document))
                 .thenReturn(new ByteArrayInputStream(pdf));
 
+        stubSuccessfulMediaInsert();
+
         boundaryBot.onShoppingBotMessage(
                 client,
                 mediaInfo(document, "exact-size-limit-test")
         );
 
-        ArgumentCaptor<StoreDtoMedia> captor =
-                ArgumentCaptor.forClass(StoreDtoMedia.class);
-        Mockito.verify(repo).insertMediaData(captor.capture());
+        StoreDtoMedia stored = captureStoredMedia();
 
-        StoreDtoMedia stored = captor.getValue();
         Path savedFile = Path.of(stored.path()).resolve(stored.fileName());
 
         assertEquals(pdf.length, stored.byteSize());
@@ -407,7 +414,7 @@ public class ShoppingBotMediaTest {
             }
 
             @Override
-            public int read(byte[] bytes, int offset, int length)
+            public int read(byte @NonNull [] bytes, int offset, int length)
                     throws IOException {
                 throw failure;
             }
@@ -430,15 +437,9 @@ public class ShoppingBotMediaTest {
 
     @Test
     void deletesSavedFileWhenDatabaseInsertFails() throws IOException {
-        loadImageHelper();
+        byte[] image = loadResource("test_image.jpeg");
 
-        ImageMessage imageMessage = new ImageMessageBuilder()
-                .mediaSize((long) image.length)
-                .mimetype("image/jpeg")
-                .build();
-
-        Mockito.when(client.downloadMedia(imageMessage))
-                .thenReturn(new ByteArrayInputStream(image));
+        ImageMessage imageMessage = downloadableImage(image);
 
         DataIntegrityViolationException failure =
                 new DataIntegrityViolationException("Simulated insert failure");
@@ -463,22 +464,14 @@ public class ShoppingBotMediaTest {
         assertSame(failure, thrown);
         Mockito.verify(repo).insertMediaData(Mockito.any(StoreDtoMedia.class));
 
-        try (Stream<Path> files = Files.walk(storageDirectory)) {
-            assertFalse(files.anyMatch(Files::isRegularFile));
-        }
+        assertNoStoredFiles();
     }
 
     @Test
     void deletesSavedFileWhenRepositoryReturnsNoGeneratedId() throws IOException {
-        loadImageHelper();
+        byte[] image = loadResource("test_image.jpeg");
 
-        ImageMessage imageMessage = new ImageMessageBuilder()
-                .mediaSize((long) image.length)
-                .mimetype("image/jpeg")
-                .build();
-
-        Mockito.when(client.downloadMedia(imageMessage))
-                .thenReturn(new ByteArrayInputStream(image));
+        ImageMessage imageMessage = downloadableImage(image);
 
         IllegalStateException failure =
                 new IllegalStateException("Failed to retrieve generated media id");
@@ -496,25 +489,17 @@ public class ShoppingBotMediaTest {
         assertSame(failure, thrown);
         Mockito.verify(repo).insertMediaData(Mockito.any(StoreDtoMedia.class));
 
-        try (Stream<Path> files = Files.walk(storageDirectory)) {
-            assertFalse(files.anyMatch(Files::isRegularFile));
-        }
+        assertNoStoredFiles();
     }
 
     @Test
     void doesNotInsertMetadataWhenFileStorageFails() throws IOException {
-        loadImageHelper();
+        byte[] image = loadResource("test_image.jpeg");
 
         Path blockedDirectory = storageDirectory.resolve(sender.user());
         Files.writeString(blockedDirectory, "Existing file");
 
-        ImageMessage imageMessage = new ImageMessageBuilder()
-                .mediaSize((long) image.length)
-                .mimetype("image/jpeg")
-                .build();
-
-        Mockito.when(client.downloadMedia(imageMessage))
-                .thenReturn(new ByteArrayInputStream(image));
+        ImageMessage imageMessage = downloadableImage(image);
 
         ChatMessageInfo info = mediaInfo(imageMessage, "file-write-failure-test");
 
@@ -535,7 +520,7 @@ public class ShoppingBotMediaTest {
 
     @Test
     void doesNotStoreMediaWhenDownloadStreamCloseFails() throws IOException {
-        loadImageHelper();
+        byte[] image = loadResource("test_image.jpeg");
 
         ImageMessage imageMessage = new ImageMessageBuilder()
                 .mediaSize((long) image.length)
@@ -568,7 +553,7 @@ public class ShoppingBotMediaTest {
 
     @Test
     void retriesWithNewFilenameWhenFileAlreadyExists() throws IOException {
-        loadDocumentHelper();
+        byte[] pdf = loadResource("test_pdf.pdf");
 
         UUID existingId = UUID.fromString("00000000-0000-0000-0000-000000000001");
         UUID replacementId = UUID.fromString("00000000-0000-0000-0000-000000000002");
@@ -587,22 +572,21 @@ public class ShoppingBotMediaTest {
         Mockito.when(client.downloadMedia(document))
                 .thenReturn(new ByteArrayInputStream(pdf));
 
+        stubSuccessfulMediaInsert();
+
         ChatMessageInfo info = mediaInfo(document, "filename-collision-test");
 
         try (MockedStatic<UUID> uuidMock = Mockito.mockStatic(UUID.class)) {
             uuidMock.when(UUID::randomUUID)
-                    .thenReturn(existingId, replacementId);
+                    .thenReturn(existingId, existingId, replacementId);
 
             bot.onShoppingBotMessage(client, info);
 
-            uuidMock.verify(UUID::randomUUID, Mockito.times(2));
+            uuidMock.verify(UUID::randomUUID, Mockito.times(3));
         }
 
-        ArgumentCaptor<StoreDtoMedia> captor =
-                ArgumentCaptor.forClass(StoreDtoMedia.class);
-        Mockito.verify(repo).insertMediaData(captor.capture());
+        StoreDtoMedia stored = captureStoredMedia();
 
-        StoreDtoMedia stored = captor.getValue();
         Path savedFile = Path.of(stored.path()).resolve(stored.fileName());
 
         assertEquals(replacementId + ".pdf", stored.fileName());
@@ -612,7 +596,7 @@ public class ShoppingBotMediaTest {
 
     @Test
     void failsWhenFilenameCollisionRetriesAreExhausted() throws IOException {
-        loadDocumentHelper();
+        byte[] pdf = loadResource("test_pdf.pdf");
 
         UUID existingId = UUID.fromString("00000000-0000-0000-0000-000000000001");
 
@@ -657,15 +641,9 @@ public class ShoppingBotMediaTest {
 
     @Test
     void deletesPartialFileWhenWritingFails() throws IOException {
-        loadImageHelper();
+        byte[] image = loadResource("test_image.jpeg");
 
-        ImageMessage imageMessage = new ImageMessageBuilder()
-                .mediaSize((long) image.length)
-                .mimetype("image/jpeg")
-                .build();
-
-        Mockito.when(client.downloadMedia(imageMessage))
-                .thenReturn(new ByteArrayInputStream(image));
+        ImageMessage imageMessage = downloadableImage(image);
 
         ChatMessageInfo info = mediaInfo(imageMessage, "partial-write-failure-test");
         IOException failure = new IOException("Simulated partial write failure");
@@ -678,7 +656,7 @@ public class ShoppingBotMediaTest {
                     if (invocation.getMethod().getName().equals("newOutputStream")) {
                         return new FilterOutputStream((OutputStream) result) {
                             @Override
-                            public void write(byte[] bytes) throws IOException {
+                            public void write(byte @NonNull [] bytes) throws IOException {
                                 out.write(bytes, 0, 1);
                                 throw failure;
                             }
@@ -698,22 +676,14 @@ public class ShoppingBotMediaTest {
 
         Mockito.verifyNoInteractions(repo);
 
-        try (Stream<Path> files = Files.walk(storageDirectory)) {
-            assertFalse(files.anyMatch(Files::isRegularFile));
-        }
+        assertNoStoredFiles();
     }
 
     @Test
     void preservesCleanupFailureWhenPartialFileDeletionFails() throws IOException {
-        loadImageHelper();
+        byte[] image = loadResource("test_image.jpeg");
 
-        ImageMessage imageMessage = new ImageMessageBuilder()
-                .mediaSize((long) image.length)
-                .mimetype("image/jpeg")
-                .build();
-
-        Mockito.when(client.downloadMedia(imageMessage))
-                .thenReturn(new ByteArrayInputStream(image));
+        ImageMessage imageMessage = downloadableImage(image);
 
         ChatMessageInfo info = mediaInfo(imageMessage, "cleanup-failure-test");
 
@@ -732,7 +702,7 @@ public class ShoppingBotMediaTest {
                     if (invocation.getMethod().getName().equals("newOutputStream")) {
                         return new FilterOutputStream((OutputStream) result) {
                             @Override
-                            public void write(byte[] bytes) throws IOException {
+                            public void write(byte @NonNull [] bytes) throws IOException {
                                 out.write(bytes, 0, 1);
                                 throw writeFailure;
                             }
@@ -766,15 +736,9 @@ public class ShoppingBotMediaTest {
 
     @Test
     void preservesDatabaseFailureWhenFileDeletionFails() throws IOException {
-        loadImageHelper();
+        byte[] image = loadResource("test_image.jpeg");
 
-        ImageMessage imageMessage = new ImageMessageBuilder()
-                .mediaSize((long) image.length)
-                .mimetype("image/jpeg")
-                .build();
-
-        Mockito.when(client.downloadMedia(imageMessage))
-                .thenReturn(new ByteArrayInputStream(image));
+        ImageMessage imageMessage = downloadableImage(image);
 
         DataIntegrityViolationException databaseFailure =
                 new DataIntegrityViolationException("Simulated insert failure");

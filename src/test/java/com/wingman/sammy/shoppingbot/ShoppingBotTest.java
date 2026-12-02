@@ -25,13 +25,14 @@ import java.util.Set;
 public class ShoppingBotTest {
     private final HashHandler encoder = Mockito.mock(HashHandler.class);
     private final MediaProperties mediaProperties = Mockito.mock(MediaProperties.class);
+    private final MediaHandlingHelper helper = Mockito.mock(MediaHandlingHelper.class);
 
     @Test
     public void writeShoppingListHappyPath () {
         String msg = "Lettuce\nעגבניה \n $Gד \n   Lettuce";
         ShoppingBotRepository repo = Mockito.mock(ShoppingBotRepository.class);
         LinkedWhatsAppClient client = Mockito.mock(LinkedWhatsAppClient.class);
-        ShoppingBot bot = new ShoppingBot(repo, encoder, mediaProperties);
+        ShoppingBot bot = new ShoppingBot(repo, helper, encoder, mediaProperties);
         var key = new MessageKeyBuilder()
                 .parentJid(Jid.of("120363415109588611@g.us"))
                 .fromMe(false)
@@ -82,7 +83,7 @@ public class ShoppingBotTest {
         Mockito.when(account.jid()).thenReturn(Optional.of(sammyJid));
         Mockito.when(account.lid()).thenReturn(Optional.empty());
 
-        ShoppingBot bot = new ShoppingBot(repo, encoder, mediaProperties);
+        ShoppingBot bot = new ShoppingBot(repo, helper, encoder, mediaProperties);
 
         ChatMessageInfo info = new ChatMessageInfoBuilder()
                 .key(key)
@@ -108,7 +109,7 @@ public class ShoppingBotTest {
     void ignoresOwnMessages() {
         var repo = Mockito.mock(ShoppingBotRepository.class);
         var client = Mockito.mock(LinkedWhatsAppClient.class);
-        var bot = new ShoppingBot(repo, encoder, mediaProperties);
+        var bot = new ShoppingBot(repo, helper, encoder, mediaProperties);
 
         var key = new MessageKeyBuilder()
                 .parentJid(Jid.of("120363415109588611@g.us"))
@@ -129,7 +130,7 @@ public class ShoppingBotTest {
     void ignoresMessagesFromOtherChats() {
         var repo = Mockito.mock(ShoppingBotRepository.class);
         var client = Mockito.mock(LinkedWhatsAppClient.class);
-        var bot = new ShoppingBot(repo, encoder, mediaProperties);
+        var bot = new ShoppingBot(repo, helper, encoder, mediaProperties);
 
         var key = new MessageKeyBuilder()
                 .parentJid(Jid.of("120363000000000000@g.us"))
@@ -164,7 +165,7 @@ public class ShoppingBotTest {
                 .key(reactionKey)
                 .message(LinkedMessageContainer.of(reaction))
                 .build();
-        var bot = new ShoppingBot(repo, encoder, mediaProperties);
+        var bot = new ShoppingBot(repo, helper, encoder, mediaProperties);
 
         bot.onShoppingBotMessage(client, info);
 
@@ -189,7 +190,7 @@ public class ShoppingBotTest {
                 .key(reactionKey)
                 .message(LinkedMessageContainer.of(reaction))
                 .build();
-        var bot = new ShoppingBot(repo, encoder, mediaProperties);
+        var bot = new ShoppingBot(repo, helper, encoder, mediaProperties);
 
         bot.onShoppingBotMessage(client, info);
 
@@ -211,7 +212,7 @@ public class ShoppingBotTest {
         var reaction = new ReactionMessageBuilder()
                 .key(key).text("").build();
         var anotherReaction = new ReactionMessageBuilder()
-                .key(key).text("❤\uFE0F").build();
+                .key(key).text("❤").build();
 
         var info = new ChatMessageInfoBuilder()
                 .key(reactionKey)
@@ -222,7 +223,7 @@ public class ShoppingBotTest {
                 .message(LinkedMessageContainer.of(anotherReaction))
                 .build();
 
-        var bot = new ShoppingBot(repo, encoder, mediaProperties);
+        var bot = new ShoppingBot(repo, helper, encoder, mediaProperties);
 
         bot.onShoppingBotMessage(client, info);
         bot.onShoppingBotMessage(client, infoWithAnotherReaction);
